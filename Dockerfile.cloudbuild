@@ -1,0 +1,297 @@
+# syntax=docker/dockerfile:1.4
+# ============================================================================
+# Consolidated Cloud Build Dockerfile for FARM template
+# Supports two frontend acquisition modes via --target flag:
+#   --target=final-build    : Build frontend from source (yarn install && build)
+#   --target=final-download : Download pre-built frontend from R2
+# ============================================================================
+
+# Global build args (must be before first FROM)
+ARG FRONTEND_IMAGE
+ARG BACKEND_IMAGE
+
+# ============================================================================
+# STAGE 1a: Build Frontend from Source (used with --target=final-build)
+# ============================================================================
+FROM ${FRONTEND_IMAGE} AS frontend-build
+
+ARG FRONTEND_ENV
+ARG BACKEND_URL
+ARG PREVIEW_DOMAIN=emergentagent.com
+ARG ARTIFACT_REGISTRY_AUTH_TOKEN
+ARG ARTIFACT_REGISTRY_NPM_REGISTRY
+ARG RETRY_MAX_ATTEMPTS
+ARG RETRY_BASE_DELAY
+
+ENV FRONTEND_ENV=REACT_APP_BACKEND_URL=${BACKEND_URL}
+
+WORKDIR /app
+RUN echo "[BUILD_LOG] [frontend-build] Copying frontend files..."
+RUN echo "[BUILD_LOG] [frontend-build] BACKEND_URL=${BACKEND_URL}"
+RUN echo "[BUILD_LOG] [frontend-build] PREVIEW_DOMAIN=${PREVIEW_DOMAIN}"
+COPY frontend/ /app/
+
+RUN echo "[BUILD_LOG] [frontend-build] Setting up frontend environment..."
+# Escape dots in PREVIEW_DOMAIN for sed regex
+RUN ESCAPED_DOMAIN=$(echo "${PREVIEW_DOMAIN}" | sed 's/\./\\./g') && \
+    sed -i "s|https://[^/]*preview[^/]*\.${ESCAPED_DOMAIN}[a-z]*|${BACKEND_URL}|g" /app/.env || true
+RUN cat /app/.env || true
+
+# AG-356: normalize the PostHog snippet baked into farm/shadcn/mono frontends
+# by the agent template (app-builder PR #178, Jan 2026). Substitutions are
+# range-scoped to the specific init() block containing the deprecated key, so
+# any customer-installed PostHog snippets in the same file are left untouched.
+# Idempotent: files without the deprecated key never have the range open.
+RUN <<'EOF'
+echo "[BUILD_LOG] [frontend-build] AG-356: normalizing PostHog config in index.html..."
+find /app -maxdepth 3 -type f -name 'index.html' | while read -r f; do
+  grep -q 'phc_xAvL2Iq4tFmANRE7kzbKwaSqp1HJjN7x48s3vr0CMjs' "$f" || continue
+  echo "[BUILD_LOG] [frontend-build]   patching $f"
+  sed -i '/phc_xAvL2Iq4tFmANRE7kzbKwaSqp1HJjN7x48s3vr0CMjs/,/^[[:space:]]*})/{
+    s|phc_xAvL2Iq4tFmANRE7kzbKwaSqp1HJjN7x48s3vr0CMjs|phc_yJW1VjHGGwmCbbrtczfqqNxgBDbhlhOWcdzcIJEOTFE|g
+    s|https://us\.i\.posthog\.com|https://ap.emergent.sh|g
+    s|https://app\.posthog\.com|https://ap.emergent.sh|g
+  }' "$f"
+done
+true
+EOF
+
+# Configure npm registry (Artifact Registry) - using heredoc to hide auth token from logs
+RUN <<EOF
+if [ -n "$ARTIFACT_REGISTRY_NPM_REGISTRY" ] && [ -n "$ARTIFACT_REGISTRY_AUTH_TOKEN" ]; then
+    echo "[BUILD_LOG] [frontend-build] Configuring Artifact Registry npm registry..."
+    REGISTRY_HOST=$(echo "$ARTIFACT_REGISTRY_NPM_REGISTRY" | sed 's|https://||' | sed 's|/$||')
+    npm config set registry "$ARTIFACT_REGISTRY_NPM_REGISTRY"
+    npm config set "//${REGISTRY_HOST}/:_authToken" "$ARTIFACT_REGISTRY_AUTH_TOKEN"
+    echo "always-auth=true" >> ~/.npmrc
+fi
+EOF
+
+RUN echo "[BUILD_LOG] [frontend-build] Installing and building frontend dependencies..."
+RUN retry_with_backoff() { \
+      local max_attempts=${RETRY_MAX_ATTEMPTS}; \
+      local base_delay=${RETRY_BASE_DELAY}; \
+      local attempt=1; \
+      while [ $attempt -le $max_attempts ]; do \
+        echo "[RETRY] Attempt $attempt of $max_attempts: $*"; \
+        if "$@"; then return 0; fi; \
+        if [ $attempt -lt $max_attempts ]; then \
+          local delay=$base_delay; \
+          local j=1; \
+          while [ $j -lt $attempt ]; do delay=$((delay * 2)); j=$((j + 1)); done; \
+          echo "[RETRY] Command failed, retrying in ${delay}s..."; \
+          sleep $delay; \
+        fi; \
+        attempt=$((attempt + 1)); \
+      done; \
+      echo "[RETRY] All $max_attempts attempts failed"; \
+      return 1; \
+    }; \
+    retry_with_backoff yarn install --prefer-offline --check-files --network-timeout 100000 && yarn build
+
+# Handle both 'build' and 'dist' output directories (CRA vs Vite)
+# Output to standardized /frontend-output for final stage
+RUN mkdir -p /frontend-output && \
+    if [ -d "build" ]; then \
+        echo "[BUILD_LOG] [frontend-build] Copying build/ to /frontend-output"; \
+        cp -r build/* /frontend-output/; \
+    elif [ -d "dist" ]; then \
+        echo "[BUILD_LOG] [frontend-build] Copying dist/ to /frontend-output"; \
+        cp -r dist/* /frontend-output/; \
+    else \
+        echo "[BUILD_LOG] [frontend-build] ERROR: No build or dist directory found"; \
+        exit 1; \
+    fi
+
+# ============================================================================
+# STAGE 1b: Download Pre-built Frontend from R2 (used with --target=final-download)
+# ============================================================================
+FROM amazon/aws-cli:2.32.6 AS frontend-download
+
+ARG CLOUDFLARE_ACCOUNT_ID
+ARG CLOUDFLARE_ARTIFACTS_BUCKET
+ARG DEPLOYMENT_NAME
+ARG TAG
+ARG AWS_ACCESS_KEY_ID
+ARG AWS_SECRET_ACCESS_KEY
+# R2 retry args - higher values since frontend-build-push runs in parallel
+ARG R2_RETRY_MAX_ATTEMPTS=30
+ARG R2_RETRY_BASE_DELAY=10
+
+ENV AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+ENV AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+
+WORKDIR /frontend-output
+
+RUN echo "[BUILD_LOG] [frontend-download] Downloading pre-built frontend from R2..."
+
+# Download with retry - frontend-build-push runs in parallel, so R2 may not be ready yet
+# Using heredoc to avoid logging sensitive URLs in build output
+RUN <<EOF
+set -e
+attempt=1
+max_attempts=${R2_RETRY_MAX_ATTEMPTS}
+base_delay=${R2_RETRY_BASE_DELAY}
+r2_source="s3://${CLOUDFLARE_ARTIFACTS_BUCKET}/${DEPLOYMENT_NAME}/${TAG}/build/"
+r2_endpoint="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+while [ $attempt -le $max_attempts ]; do
+    echo "[R2_DOWNLOAD] Attempt $attempt of $max_attempts"
+    if aws s3 sync "$r2_source" . --endpoint-url "$r2_endpoint" 2>/dev/null && \
+       [ "$(ls -A 2>/dev/null | head -1)" != "" ]; then
+        echo "[R2_DOWNLOAD] Successfully downloaded frontend artifacts"
+        ls -la
+        break
+    fi
+    if [ $attempt -lt $max_attempts ]; then
+        echo "[R2_DOWNLOAD] Artifacts not ready yet, waiting ${base_delay}s..."
+        sleep $base_delay
+    else
+        echo "[R2_DOWNLOAD] ERROR: Failed after $max_attempts attempts"
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+done
+EOF
+
+# ============================================================================
+# STAGE 2: Build Backend (shared by both frontend modes)
+# ============================================================================
+FROM ${BACKEND_IMAGE} AS backend-build
+
+ARG ARTIFACT_REGISTRY_AUTH_TOKEN
+ARG ARTIFACT_REGISTRY_PYPI_INDEX
+ARG RETRY_MAX_ATTEMPTS
+ARG RETRY_BASE_DELAY
+
+WORKDIR /app
+
+RUN echo "[BUILD_LOG] [backend-build] Setting up backend environment..."
+RUN echo "[BUILD_LOG] [backend-build] Copying backend files..."
+COPY backend/ /app/backend/
+
+# Copy cached site-packages if available (for faster installs)
+COPY pip-cache/pip-wheels /tmp/pip-cache
+# Copy cached console scripts (uvicorn, black, flake8, etc.)
+COPY pip-cache/pip-bin /tmp/pip-bin
+
+# Restore cached packages to site-packages if available
+RUN if [ -d "/tmp/pip-cache" ] && [ "$(ls -A /tmp/pip-cache 2>/dev/null | head -1)" ]; then \
+      PACKAGE_COUNT=$(ls -1 /tmp/pip-cache 2>/dev/null | wc -l); \
+      echo "[BUILD_LOG] [backend-build] Restoring cached packages to site-packages (excluding pip internals)..."; \
+      cd /tmp/pip-cache && \
+      for pkg in *; do \
+        case "$pkg" in \
+          pip|pip-*|_pip*|setuptools|setuptools-*|wheel|wheel-*|pkg_resources|distutils*|_distutils*) \
+            echo "[BUILD_LOG] [backend-build] Skipping $pkg (core package)"; \
+            ;; \
+          *) \
+            cp -rn "$pkg" /usr/local/lib/python3.11/site-packages/ 2>/dev/null || true; \
+            ;; \
+        esac; \
+      done; \
+      echo "[BUILD_LOG] [backend-build] Cache restore complete"; \
+    else \
+      echo "[BUILD_LOG] [backend-build] No pip cache found, will do fresh install"; \
+    fi
+
+# Restore cached console scripts to /usr/local/bin if available
+RUN if [ -d "/tmp/pip-bin" ] && [ "$(ls -A /tmp/pip-bin 2>/dev/null | head -1)" ]; then \
+      BIN_COUNT=$(ls -1 /tmp/pip-bin 2>/dev/null | wc -l); \
+      echo "[BUILD_LOG] [backend-build] Restoring $BIN_COUNT cached console scripts to /usr/local/bin..."; \
+      cp -rn /tmp/pip-bin/* /usr/local/bin/ 2>/dev/null || true; \
+      echo "[BUILD_LOG] [backend-build] Console scripts restore complete"; \
+    else \
+      echo "[BUILD_LOG] [backend-build] No cached console scripts found"; \
+    fi
+
+# Install Python dependencies
+RUN echo "[BUILD_LOG] [backend-build] Installing Python dependencies..."
+ARG EMERGENT_PYPI_INDEX=https://d33sy5i8bnduwe.cloudfront.net/simple/
+RUN pip config set global.extra-index-url "${EMERGENT_PYPI_INDEX}"
+# Configure Artifact Registry PyPI if provided (using heredoc to hide auth token from logs)
+RUN <<EOF
+if [ -n "$ARTIFACT_REGISTRY_PYPI_INDEX" ] && [ -n "$ARTIFACT_REGISTRY_AUTH_TOKEN" ]; then
+    echo "[BUILD_LOG] [backend-build] Configuring Artifact Registry PyPI index..."
+    pip config set global.index-url "https://oauth2accesstoken:${ARTIFACT_REGISTRY_AUTH_TOKEN}@$(echo $ARTIFACT_REGISTRY_PYPI_INDEX | sed 's|https://||')"
+fi
+EOF
+RUN retry_with_backoff() { \
+      local max_attempts=${RETRY_MAX_ATTEMPTS}; \
+      local base_delay=${RETRY_BASE_DELAY}; \
+      local attempt=1; \
+      while [ $attempt -le $max_attempts ]; do \
+        echo "[RETRY] Attempt $attempt of $max_attempts: $*"; \
+        if "$@"; then return 0; fi; \
+        if [ $attempt -lt $max_attempts ]; then \
+          local delay=$base_delay; \
+          local j=1; \
+          while [ $j -lt $attempt ]; do delay=$((delay * 2)); j=$((j + 1)); done; \
+          echo "[RETRY] Command failed, retrying in ${delay}s..."; \
+          sleep $delay; \
+        fi; \
+        attempt=$((attempt + 1)); \
+      done; \
+      echo "[RETRY] All $max_attempts attempts failed"; \
+      return 1; \
+    }; \
+    if grep -qi "^litellm" /app/backend/requirements.txt 2>/dev/null; then \
+        echo "[BUILD_LOG] Installing litellm from internal asset store..."; \
+        pip install --no-cache-dir --no-dependencies "https://customer-assets.emergentagent.com/internal-asset/library/litellm-1.80.0-py3-none-any.whl"; \
+        sed -i '/^litellm/Id' /app/backend/requirements.txt; \
+    fi; \
+    retry_with_backoff pip install --no-cache-dir --no-dependencies -r /app/backend/requirements.txt
+
+# ============================================================================
+# STAGE 3: Final Base Image (shared setup without frontend)
+# ============================================================================
+FROM ${BACKEND_IMAGE} AS final-base
+
+ARG POST_INSTALL_COMMANDS=""
+
+WORKDIR /app
+
+RUN echo "[BUILD_LOG] [final-base] Setting up final image base..."
+
+# Copy entrypoint script and make executable
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# Copy nginx config
+ENV DEBIAN_FRONTEND=noninteractive
+COPY nginx.conf /etc/nginx/nginx.conf
+
+# Copy app files
+COPY . /app
+
+# Copy installed Python packages from backend-build stage
+COPY --from=backend-build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=backend-build /usr/local/bin/ /usr/local/bin/
+
+# Run optional post-install commands if provided
+RUN if [ -n "$POST_INSTALL_COMMANDS" ]; then \
+        echo "[BUILD_LOG] [final-base] Running post-install commands: $POST_INSTALL_COMMANDS"; \
+        eval "$POST_INSTALL_COMMANDS"; \
+    fi
+
+ENV PYTHONUNBUFFERED=1
+
+# ============================================================================
+# STAGE 4a: Final Image with Built Frontend (--target=final-build)
+# ============================================================================
+FROM final-base AS final-build
+
+RUN echo "[BUILD_LOG] [final-build] Copying built frontend..."
+COPY --from=frontend-build /frontend-output /usr/share/nginx/html
+
+CMD ["bash", "/entrypoint.sh"]
+
+# ============================================================================
+# STAGE 4b: Final Image with Downloaded Frontend (--target=final-download)
+# ============================================================================
+FROM final-base AS final-download
+
+RUN echo "[BUILD_LOG] [final-download] Copying downloaded frontend from R2..."
+COPY --from=frontend-download /frontend-output /usr/share/nginx/html
+
+CMD ["bash", "/entrypoint.sh"]
